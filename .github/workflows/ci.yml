@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    strategy:
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Lint and static checks
+        run: python scripts/lint_repo.py
+
+      - name: Unit tests (ResourceWarning strict)
+        run: python -W error::ResourceWarning -m unittest discover -s tests -t . -v
+
+      - name: Isolated install, doctor, uninstall smoke test
+        shell: python
+        run: |
+          import subprocess, sys, tempfile
+          with tempfile.TemporaryDirectory() as tmp:
+              subprocess.run([sys.executable, "agy_auto_compact.py", "install", "--home", tmp, "--no-scheduler"], check=True)
+              subprocess.run([sys.executable, "agy_auto_compact.py", "doctor", "--home", tmp, "--json"], check=True)
+              subprocess.run([sys.executable, "agy_auto_compact.py", "uninstall", "--home", tmp, "--no-scheduler"], check=True)
