@@ -1,5 +1,4 @@
 import contextlib
-import dataclasses
 import datetime
 import json
 import os
@@ -81,6 +80,7 @@ class TestConfigAndTranscript(unittest.TestCase):
                 "c1",
                 [
                     "{bad-json",
+                    "12345",
                     json.dumps({"step_index": 1, "type": "USER_INPUT", "content": "<USER_REQUEST>hi</USER_REQUEST>"}),
                     json.dumps({"step_index": 2, "type": "PLANNER_RESPONSE", "input_tokens": 1200, "cache_read_tokens": 180000}),
                 ],
@@ -110,9 +110,22 @@ class TestConfigAndTranscript(unittest.TestCase):
             )
             self.assertTrue(aac.inspect_transcript(tp_cmd)["alreadyCompacted"])
 
+    def test_inspect_transcript_adaptive_tail_and_2mb_cap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app_root = pathlib.Path(tmp) / ".gemini" / "antigravity"
+            planner = json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 5000, "cache_read_tokens": 220000})
 
-class TestCandidatesAndCooldown(unittest.TestCase):
-    def test_fetch_candidates_filtering(self):
+            big_tool = json.dumps({"step_index": 2, "type": "GENERIC", "content": "X" * 350_000})
+            tp_mid = _write_transcript(app_root, "c-mid", [planner, big_tool])
+            self.assertEqual(aac.inspect_transcript(tp_mid)["usedTokens"], 225_000)
+
+            huge_tool = json.dumps({"step_index": 2, "type": "GENERIC", "content": "Y" * 2_400_000})
+            tp_huge = _write_transcript(app_root, "c-huge", [planner, huge_tool])
+            self.assertEqual(aac.inspect_transcript(tp_huge)["usedTokens"], 0)
+
+
+class TestCandidatesListAndIgnore(unittest.TestCase):
+    def test_fetch_candidates_filtering_and_ignore(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = pathlib.Path(tmp)
             paths = aac.resolve_paths(home_override=home, app_data_override="antigravity")
@@ -123,19 +136,21 @@ class TestCandidatesAndCooldown(unittest.TestCase):
                 return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
             rows = [
-                ("c-idle-ok", "Idle OK", 10, iso(1200), "[]", "CASCADE_RUN_STATUS_IDLE", "", 0, 0, 0),
-                ("c-imm-ok", "Immediate OK", 12, iso(60), "[]", "CASCADE_RUN_STATUS_IDLE", "", 0, 0, 0),
+                ("c-idle-ok-long-id", "Idle OK", 10, iso(1200), "[]", "CASCADE_RUN_STATUS_IDLE", "", 0, 0, 0),
+                ("c-imm-ok-long-id", "Immediate OK", 12, iso(60), "[]", "CASCADE_RUN_STATUS_IDLE", "", 0, 0, 0),
+                ("c-ignored-prefix", "Ignored", 13, iso(1200), "[]", "CASCADE_RUN_STATUS_IDLE", "", 0, 0, 0),
                 ("c-too-fresh", "Too Fresh", 8, iso(120), "[]", "CASCADE_RUN_STATUS_IDLE", "", 0, 0, 0),
                 ("c-running", "Running", 14, iso(1200), "[]", "CASCADE_RUN_STATUS_RUNNING", "", 0, 1, 0),
                 ("c-archived", "Archived", 15, iso(1200), "[]", "CASCADE_RUN_STATUS_IDLE", "", 0, 0, 0),
                 ("c-old", "Too Old", 16, iso(7200), "[]", "CASCADE_RUN_STATUS_IDLE", "", 0, 0, 0),
-                ("c-sub", "Subagent", 17, iso(1200), "[]", "CASCADE_RUN_STATUS_IDLE", "c-idle-ok", 1, 0, 0),
+                ("c-sub", "Subagent", 17, iso(1200), "[]", "CASCADE_RUN_STATUS_IDLE", "c-idle-ok-long-id", 1, 0, 0),
             ]
             _init_db(paths.summary_db, rows)
 
             for cid, tok in [
-                ("c-idle-ok", 160_000),
-                ("c-imm-ok", 260_000),
+                ("c-idle-ok-long-id", 160_000),
+                ("c-imm-ok-long-id", 260_000),
+                ("c-ignored-prefix", 280_000),
                 ("c-too-fresh", 160_000),
                 ("c-running", 260_000),
                 ("c-archived", 260_000),
@@ -152,11 +167,64 @@ class TestCandidatesAndCooldown(unittest.TestCase):
             ann.parent.mkdir(parents=True, exist_ok=True)
             ann.write_text("archived: true\n", encoding="utf-8")
 
+            paths.ignore_file.parent.mkdir(parents=True, exist_ok=True)
+            # UTF-8 BOM + prefix entry
+            paths.ignore_file.write_bytes(b"\xef\xbb\xbf" + json.dumps(["c-ignored"]).encode("utf-8"))
+
             cfg = aac.CompactConfig(app_data_dir="antigravity")
             with contextlib.closing(sqlite3.connect(paths.summary_db)) as con:
                 cands = aac.fetch_candidates(con, paths, cfg, now, None, False)
 
-            self.assertEqual({c["conversationId"] for c in cands}, {"c-idle-ok", "c-imm-ok"})
+            self.assertEqual({c["conversationId"] for c in cands}, {"c-idle-ok-long-id", "c-imm-ok-long-id"})
+
+            # list --json and plain output (full ID preserved)
+            r_json = subprocess.run(
+                [sys.executable, str(REPO / "agy_auto_compact.py"), "list", "--home", tmp, "--json"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            listed = json.loads(r_json.stdout)
+            by_id = {row["conversationId"]: row for row in listed}
+            self.assertIn("c-idle-ok-long-id", by_id)
+            self.assertEqual(by_id["c-ignored-prefix"]["reason"], "ignored")
+            self.assertNotIn("c-sub", by_id)
+
+            r_plain = subprocess.run(
+                [sys.executable, str(REPO / "agy_auto_compact.py"), "list", "--home", tmp],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("c-idle-ok-long-id", r_plain.stdout)
+
+    def test_list_missing_empty_db_and_corrupt_ignore_fail_open(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp)
+            paths = aac.resolve_paths(home_override=home, app_data_override="antigravity")
+
+            # Missing DB
+            r_missing = subprocess.run(
+                [sys.executable, str(REPO / "agy_auto_compact.py"), "list", "--home", tmp, "--json"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(json.loads(r_missing.stdout), [])
+
+            # Empty DB + corrupt ignore.json + directory ignore.json
+            _init_db(paths.summary_db, [])
+            paths.ignore_file.parent.mkdir(parents=True, exist_ok=True)
+            paths.ignore_file.write_text("{corrupt", encoding="utf-8")
+            self.assertEqual(aac.load_ignore_list(paths.ignore_file), [])
+
+            r_empty = subprocess.run(
+                [sys.executable, str(REPO / "agy_auto_compact.py"), "list", "--home", tmp],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertIn("No top-level conversations found.", r_empty.stdout)
 
     def test_error_retry_cooldown(self):
         now = 1_000_000.0
@@ -174,9 +242,10 @@ class TestCandidatesAndCooldown(unittest.TestCase):
 
 
 class TestHooksLockAndCli(unittest.TestCase):
-    def test_stop_hook_fail_open_and_skip(self):
+    def test_stop_hook_fail_open_and_ignore(self):
         with tempfile.TemporaryDirectory() as tmp:
-            paths = aac.resolve_paths(home_override=pathlib.Path(tmp))
+            home = pathlib.Path(tmp)
+            paths = aac.resolve_paths(home_override=home)
             cfg = aac.CompactConfig()
             for raw in ["not-json", "[]", json.dumps({"conversationId": "abc", "lastUserInput": "/compact"})]:
                 r = subprocess.run(
@@ -190,6 +259,23 @@ class TestHooksLockAndCli(unittest.TestCase):
 
             self.assertEqual(aac.handle_stop_hook(cfg, paths, stdin_text="{bad"), 0)
 
+            # Ignored conversation skips scheduling even if transcript tokens exceed threshold
+            _write_transcript(
+                paths.app_root,
+                "c-stop-ignored",
+                [json.dumps({"step_index": 1, "type": "PLANNER_RESPONSE", "input_tokens": 0, "cache_read_tokens": 300_000})],
+            )
+            paths.ignore_file.parent.mkdir(parents=True, exist_ok=True)
+            paths.ignore_file.write_text(json.dumps(["c-stop-ignored"]), encoding="utf-8")
+            self.assertEqual(
+                aac.handle_stop_hook(
+                    cfg,
+                    paths,
+                    stdin_text=json.dumps({"conversationId": "c-stop-ignored", "lastUserInput": "hi"}),
+                ),
+                0,
+            )
+
     def test_lock_contention_and_release(self):
         with tempfile.TemporaryDirectory() as tmp:
             lock_path = pathlib.Path(tmp) / "lock"
@@ -202,12 +288,58 @@ class TestHooksLockAndCli(unittest.TestCase):
             self.assertIsNotNone(fd3)
             aac.release_lock(fd3)
 
-    def test_install_doctor_uninstall_isolated(self):
+    def test_install_corrupt_hooks_backup_dry_run_and_force(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = pathlib.Path(tmp)
+            hooks_file = home / ".gemini" / "config" / "hooks.json"
+            hooks_file.parent.mkdir(parents=True, exist_ok=True)
+            bad_raw = "{corrupt json"
+            hooks_file.write_text(bad_raw, encoding="utf-8")
+            bak_file = hooks_file.with_name("hooks.json.bak")
+
+            # dry-run must fail cleanly WITHOUT creating .bak or installing script
+            r_dry = subprocess.run(
+                [sys.executable, str(REPO / "agy_auto_compact.py"), "install", "--home", tmp, "--no-scheduler", "--dry-run"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_dry.returncode, 0)
+            self.assertFalse(bak_file.exists())
+            self.assertFalse((home / ".local" / "bin" / "agy-auto-compact.py").exists())
+
+            # real run without --force backs up and exits non-zero BEFORE copying script
+            r_fail = subprocess.run(
+                [sys.executable, str(REPO / "agy_auto_compact.py"), "install", "--home", tmp, "--no-scheduler"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_fail.returncode, 0)
+            self.assertTrue(bak_file.is_file())
+            self.assertEqual(bak_file.read_text(encoding="utf-8"), bad_raw)
+            self.assertFalse((home / ".local" / "bin" / "agy-auto-compact.py").exists())
+
+            # --force succeeds and registers hook
+            r_force = subprocess.run(
+                [sys.executable, str(REPO / "agy_auto_compact.py"), "install", "--home", tmp, "--no-scheduler", "--force"],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r_force.returncode, 0)
+            parsed = json.loads(hooks_file.read_text(encoding="utf-8"))
+            self.assertIn(aac.HOOK_KEY, parsed)
+
+    def test_install_doctor_resilient_and_uninstall_isolated(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = pathlib.Path(tmp)
             hooks_file = home / ".gemini" / "config" / "hooks.json"
             hooks_file.parent.mkdir(parents=True, exist_ok=True)
             hooks_file.write_text(json.dumps({"agy-superpowers": {"SessionStart": []}}), encoding="utf-8")
+
+            # Corrupt state.json with non-dict compacted must not crash doctor
+            state_file = home / ".local" / "state" / "agy-idle-compact" / "state.json"
+            state_file.parent.mkdir(parents=True, exist_ok=True)
+            state_file.write_text(json.dumps({"version": 1, "compacted": None}), encoding="utf-8")
 
             subprocess.run(
                 [sys.executable, str(REPO / "agy_auto_compact.py"), "install", "--home", tmp, "--no-scheduler"],
@@ -221,13 +353,20 @@ class TestHooksLockAndCli(unittest.TestCase):
             self.assertIn("agy-superpowers", hooks_after)
             self.assertIn(aac.HOOK_KEY, hooks_after)
 
+            env = os.environ.copy()
+            env["PATH"] = ""
+            env["AGY_BIN"] = ""
+            env["LOCALAPPDATA"] = ""
             doc = subprocess.run(
                 [sys.executable, str(REPO / "agy_auto_compact.py"), "doctor", "--home", tmp, "--json"],
+                env=env,
                 check=True,
                 capture_output=True,
                 text=True,
             )
             report = json.loads(doc.stdout)
+            self.assertFalse(report["checks"]["agyCli"]["ok"])
+            self.assertFalse(report["checks"]["summaryDb"]["ok"])
             self.assertTrue(report["checks"]["installedScript"]["ok"])
             self.assertTrue(report["checks"]["hooksJson"]["ok"])
 

@@ -78,7 +78,7 @@ def check_portability_and_privacy() -> list[str]:
     return errors
 
 
-def check_license_and_attribution() -> list[str]:
+def check_license_and_pruned_docs() -> list[str]:
     errors: list[str] = []
     lic = REPO_ROOT / "LICENSE"
     if not lic.is_file():
@@ -93,6 +93,14 @@ def check_license_and_attribution() -> list[str]:
         readme_text = readme.read_text(encoding="utf-8")
         if "vittoriocompagno/antigravity-kit" not in readme_text:
             errors.append("README.md must credit vittoriocompagno/antigravity-kit")
+
+    # Enforce empirical ablation pruning decision: keep agent instructions <= 500 bytes, no PROMPT.md
+    prompt_md = REPO_ROOT / "PROMPT.md"
+    if prompt_md.exists():
+        errors.append("PROMPT.md must remain removed per ablation pruning rule")
+    agents_md = REPO_ROOT / "AGENTS.md"
+    if agents_md.is_file() and agents_md.stat().st_size > 500:
+        errors.append(f"AGENTS.md exceeds 500-byte pruned budget ({agents_md.stat().st_size} B)")
     return errors
 
 
@@ -100,13 +108,13 @@ def main() -> int:
     all_errors = [
         *check_syntax_and_stdlib(),
         *check_portability_and_privacy(),
-        *check_license_and_attribution(),
+        *check_license_and_pruned_docs(),
     ]
     if all_errors:
         for err in all_errors:
             print(f"[lint FAIL] {err}", file=sys.stderr)
         return 1
-    print("[lint OK] syntax, stdlib-only, CompactConfig typing, portability, privacy, and license checks passed.")
+    print("[lint OK] syntax, stdlib-only, CompactConfig typing, portability, privacy, pruned-docs, and license checks passed.")
     return 0
 
 

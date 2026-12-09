@@ -41,6 +41,26 @@ SYSTEMD_SERVICE_NAME = "agy-auto-compact.service"
 SYSTEMD_TIMER_NAME = "agy-auto-compact.timer"
 LAUNCHD_LABEL = "com.antigravity.auto-compact"
 
+TOP_LEVEL_CONVS_SQL = """
+    SELECT
+        conversation_id,
+        title,
+        step_count,
+        last_modified_time,
+        workspace_uris,
+        status,
+        parent_conversation_id,
+        nesting_depth,
+        not_fully_idle,
+        killed
+    FROM conversation_summaries
+    WHERE parent_conversation_id = ''
+      AND nesting_depth = 0
+      AND killed = 0
+    ORDER BY last_modified_time DESC
+    LIMIT 100
+"""
+
 _LOG_FILE: Path | None = None
 _LOG_MAX_BYTES = 2 * 1024 * 1024
 
@@ -104,6 +124,10 @@ class RuntimePaths:
         return self.state_dir / "state.json"
 
     @property
+    def ignore_file(self) -> Path:
+        return self.state_dir / "ignore.json"
+
+    @property
     def lock_file(self) -> Path:
         return self.state_dir / "lock"
 
@@ -147,13 +171,13 @@ def resolve_paths(
     elif home_override is not None:
         gemini_dir = home / ".gemini"
     else:
-        env_gemini = os.environ.get("AGY_GEMINI_DIR")
+        env_gemini = os.environ.get("AGY_GEMINI_DIR", "").strip()
         gemini_dir = Path(env_gemini).expanduser() if env_gemini else home / ".gemini"
 
     if home_override is not None:
         state_dir = home / ".local" / "state" / "agy-idle-compact"
     else:
-        xdg_state = os.environ.get("XDG_STATE_HOME")
+        xdg_state = os.environ.get("XDG_STATE_HOME", "").strip()
         base_state = Path(xdg_state).expanduser() if xdg_state else home / ".local" / "state"
         state_dir = base_state / "agy-idle-compact"
 
@@ -168,26 +192,35 @@ def resolve_paths(
 
 
 def resolve_agy_bin(home: Path | None = None) -> str | None:
-    env_bin = os.environ.get("AGY_BIN")
+    env_bin = os.environ.get("AGY_BIN", "").strip()
     if env_bin:
-        p = Path(env_bin).expanduser()
-        if p.is_file() or shutil.which(env_bin):
-            return str(p) if p.is_file() else env_bin
-        return None
+        try:
+            p = Path(env_bin).expanduser()
+            if p.is_file():
+                return str(p)
+        except OSError:
+            pass
+        found = shutil.which(env_bin)
+        return found if found else None
 
     which_bin = shutil.which("agy")
     if which_bin:
         return which_bin
 
     base_home = home or Path.home()
+    local_app_env = os.environ.get("LOCALAPPDATA", "").strip()
+    local_app = Path(local_app_env) if local_app_env else (base_home / "AppData" / "Local")
     candidates = [
-        Path(os.environ.get("LOCALAPPDATA", base_home / "AppData" / "Local")) / "agy" / "bin" / "agy.exe",
+        local_app / "agy" / "bin" / "agy.exe",
         base_home / ".local" / "bin" / ("agy.exe" if IS_WINDOWS else "agy"),
         Path("/usr/local/bin/agy"),
     ]
     for cand in candidates:
-        if cand.is_file():
-            return str(cand)
+        try:
+            if cand.is_file():
+                return str(cand)
+        except OSError:
+            continue
     return None
 
 
@@ -276,9 +309,9 @@ def parse_timestamp(value: str | None) -> float | None:
 
 
 def load_state(state_file: Path) -> dict:
-    if not state_file.exists():
-        return {"version": 1, "compacted": {}}
     try:
+        if not state_file.is_file():
+            return {"version": 1, "compacted": {}}
         data = json.loads(state_file.read_text(encoding="utf-8"))
         if isinstance(data, dict) and isinstance(data.get("compacted"), dict):
             return data
@@ -290,10 +323,10 @@ def load_state(state_file: Path) -> dict:
 def save_state(state_file: Path, state: dict) -> None:
     state_file.parent.mkdir(parents=True, exist_ok=True)
     compacted = state.get("compacted", {})
-    if len(compacted) > 200:
+    if isinstance(compacted, dict) and len(compacted) > 200:
         items = sorted(
             compacted.items(),
-            key=lambda kv: kv[1].get("attemptedAt", 0),
+            key=lambda kv: kv[1].get("attemptedAt", 0) if isinstance(kv[1], dict) else 0,
             reverse=True,
         )[:200]
         state["compacted"] = dict(items)
@@ -302,37 +335,42 @@ def save_state(state_file: Path, state: dict) -> None:
     tmp.replace(state_file)
 
 
+def load_ignore_list(ignore_file: Path) -> list[str]:
+    """Fail-open loader for ignore.json (supports UTF-8 BOM, rejects non-list/non-str)."""
+    try:
+        if not ignore_file.is_file():
+            return []
+        raw = ignore_file.read_text(encoding="utf-8-sig")
+        data = json.loads(raw)
+        if not isinstance(data, list):
+            return []
+        return [item.strip() for item in data if isinstance(item, str) and item.strip()]
+    except Exception:
+        return []
+
+
+def is_ignored(cid: str, ignore_entries: list[str]) -> bool:
+    if not cid or not ignore_entries:
+        return False
+    return any(entry and (cid == entry or cid.startswith(entry)) for entry in ignore_entries)
+
+
 def is_archived(app_root: Path, cid: str) -> bool:
     pbtxt = app_root / "annotations" / f"{cid}.pbtxt"
-    if not pbtxt.is_file():
-        return False
     try:
+        if not pbtxt.is_file():
+            return False
         return bool(ARCHIVED_PBTXT_RE.search(pbtxt.read_text(encoding="utf-8", errors="replace")))
     except OSError:
         return False
 
 
-def inspect_transcript(transcript_path: Path, max_tail_bytes: int = 262_144) -> dict:
-    """Read tail of transcript.jsonl to get latest context tokens and compaction status."""
+def _parse_transcript_lines(lines: list[str]) -> dict:
     info = {
         "usedTokens": 0,
         "alreadyCompacted": False,
         "lastStepIndex": -1,
     }
-    if not transcript_path.is_file():
-        return info
-
-    try:
-        size = transcript_path.stat().st_size
-        read_len = min(size, max_tail_bytes)
-        with transcript_path.open("rb") as f:
-            if size > read_len:
-                f.seek(size - read_len)
-                f.readline()
-            lines = f.read().decode("utf-8", errors="replace").splitlines()
-    except OSError:
-        return info
-
     last_meaningful_type = None
     last_user_text = ""
 
@@ -343,6 +381,8 @@ def inspect_transcript(transcript_path: Path, max_tail_bytes: int = 262_144) -> 
         try:
             row = json.loads(line)
         except json.JSONDecodeError:
+            continue
+        if not isinstance(row, dict):
             continue
 
         step_idx = row.get("step_index")
@@ -355,8 +395,9 @@ def inspect_transcript(transcript_path: Path, max_tail_bytes: int = 262_144) -> 
 
         if rtype == "USER_INPUT" and not last_user_text:
             content = row.get("content") or ""
-            m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.DOTALL)
-            last_user_text = (m.group(1) if m else content).strip().lower()
+            if isinstance(content, str):
+                m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", content, re.DOTALL)
+                last_user_text = (m.group(1) if m else content).strip().lower()
 
         if rtype == "PLANNER_RESPONSE" and info["usedTokens"] == 0:
             inp = int(row.get("input_tokens") or 0)
@@ -373,6 +414,36 @@ def inspect_transcript(transcript_path: Path, max_tail_bytes: int = 262_144) -> 
         info["alreadyCompacted"] = True
 
     return info
+
+
+def inspect_transcript(
+    transcript_path: Path,
+    max_tail_bytes: int = 262_144,
+    hard_cap_bytes: int = 2_097_152,
+) -> dict:
+    """Read tail of transcript.jsonl, adaptively expanding up to 2 MB when needed."""
+    empty = {"usedTokens": 0, "alreadyCompacted": False, "lastStepIndex": -1}
+    try:
+        if not transcript_path.is_file():
+            return empty
+        cap = max(1, hard_cap_bytes)
+        window = min(max(1, max_tail_bytes), cap)
+        with transcript_path.open("rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            while True:
+                read_len = min(size, window)
+                if size > read_len:
+                    f.seek(size - read_len)
+                    f.readline()
+                else:
+                    f.seek(0)
+                lines = f.read().decode("utf-8", errors="replace").splitlines()
+                info = _parse_transcript_lines(lines)
+                if info["usedTokens"] > 0 or read_len >= size or window >= cap:
+                    return info
+                window = min(window * 2, cap)
+    except OSError:
+        return empty
 
 
 def workspace_from_uris(raw: str | None, fallback_home: Path) -> str:
@@ -396,94 +467,13 @@ def workspace_from_uris(raw: str | None, fallback_home: Path) -> str:
     return str(fallback_home)
 
 
-def fetch_candidates(
-    con: sqlite3.Connection,
-    paths: RuntimePaths,
-    cfg: CompactConfig,
-    now_ts: float,
-    only_conv: str | None,
-    verbose: bool,
-) -> list[dict]:
-    query = """
-        SELECT
-            conversation_id,
-            title,
-            step_count,
-            last_modified_time,
-            workspace_uris,
-            status,
-            parent_conversation_id,
-            nesting_depth,
-            not_fully_idle,
-            killed
-        FROM conversation_summaries
-        WHERE parent_conversation_id = ''
-          AND nesting_depth = 0
-          AND killed = 0
-        ORDER BY last_modified_time DESC
-        LIMIT 100
-    """
-    candidates = []
-    for row in con.execute(query):
-        cid, title, step_count, last_mod, ws_uris, status, parent_id, depth, not_idle, killed = row
-        if only_conv and cid != only_conv:
-            continue
-        if parent_id or depth or killed:
-            continue
-
-        mod_ts = parse_timestamp(last_mod)
-        if mod_ts is None:
-            continue
-        idle_sec = now_ts - mod_ts
-
-        if not only_conv and cfg.max_idle_sec > 0 and idle_sec > cfg.max_idle_sec:
-            continue
-
-        transcript_path = (
-            paths.app_root / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
-        )
-        tinfo = inspect_transcript(transcript_path)
-        used_tokens = tinfo["usedTokens"]
-        if used_tokens < cfg.min_tokens:
-            continue
-
-        is_immediate = cfg.immediate_tokens > 0 and used_tokens >= cfg.immediate_tokens
-        reason = None
-        if status != "CASCADE_RUN_STATUS_IDLE" or not_idle:
-            reason = f"status={status} not_fully_idle={not_idle}"
-        elif tinfo["alreadyCompacted"]:
-            reason = "already compacted"
-        elif is_archived(paths.app_root, cid):
-            reason = "archived"
-        elif not only_conv and not is_immediate and idle_sec < cfg.min_idle_sec:
-            reason = f"idle {idle_sec/60:.1f}m < {cfg.min_idle_sec/60:.1f}m"
-
-        if reason:
-            if verbose:
-                log(f"skip {cid[:12]} ({title!r}, {used_tokens:,} tok): {reason}")
-            continue
-
-        candidates.append(
-            {
-                "conversationId": cid,
-                "title": title,
-                "stepCount": int(step_count or 0),
-                "usedTokens": used_tokens,
-                "idleSec": idle_sec,
-                "cwd": workspace_from_uris(ws_uris, paths.home),
-                "transcriptPath": transcript_path,
-            }
-        )
-    return candidates
-
-
 def should_skip_previous_attempt(
     prev: dict | None,
     step_count: int,
     now_ts: float,
     error_cooldown_sec: int,
 ) -> tuple[bool, str]:
-    if not prev or prev.get("stepCount") != step_count:
+    if not isinstance(prev, dict) or prev.get("stepCount") != step_count:
         return False, ""
     status = prev.get("status")
     if status == "error" and error_cooldown_sec >= 0:
@@ -492,6 +482,176 @@ def should_skip_previous_attempt(
             return False, ""
         return True, f"error cooldown ({int(error_cooldown_sec - elapsed)}s left at step {step_count})"
     return True, f"already attempted at step {step_count} (status={status})"
+
+
+def _evaluate_conversation_row(
+    row: tuple,
+    paths: RuntimePaths,
+    cfg: CompactConfig,
+    now_ts: float,
+    ignore_entries: list[str],
+    compacted_map: dict,
+    *,
+    only_conv: str | None = None,
+    enforce_max_idle: bool = True,
+    require_min_tokens: bool = True,
+) -> dict | None:
+    cid, title, step_count, last_mod, ws_uris, status, parent_id, depth, not_idle, killed = row
+    if parent_id or depth or killed:
+        return None
+    if only_conv and cid != only_conv:
+        return None
+
+    mod_ts = parse_timestamp(last_mod)
+    if mod_ts is None:
+        return None
+    idle_sec = now_ts - mod_ts
+    step_num = int(step_count or 0)
+    transcript_path = paths.app_root / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+
+    # Cheap checks before reading transcript from disk
+    if is_ignored(cid, ignore_entries):
+        return {
+            "conversationId": cid,
+            "title": title or "",
+            "stepCount": step_num,
+            "usedTokens": 0,
+            "idleSec": idle_sec,
+            "idleMin": round(idle_sec / 60, 1),
+            "status": status,
+            "cwd": workspace_from_uris(ws_uris, paths.home),
+            "transcriptPath": transcript_path,
+            "eligible": False,
+            "reason": "ignored",
+        }
+
+    if enforce_max_idle and not only_conv and cfg.max_idle_sec > 0 and idle_sec > cfg.max_idle_sec:
+        return None
+
+    tinfo = inspect_transcript(transcript_path)
+    used_tokens = tinfo["usedTokens"]
+    if require_min_tokens and used_tokens < cfg.min_tokens:
+        return None
+
+    is_immediate = cfg.immediate_tokens > 0 and used_tokens >= cfg.immediate_tokens
+    reason = "eligible"
+    if status != "CASCADE_RUN_STATUS_IDLE" or not_idle:
+        reason = f"status={status} not_fully_idle={not_idle}"
+    elif tinfo["alreadyCompacted"]:
+        reason = "already compacted"
+    elif is_archived(paths.app_root, cid):
+        reason = "archived"
+    elif used_tokens < cfg.min_tokens:
+        reason = f"tokens {used_tokens:,} < {cfg.min_tokens:,}"
+    elif not only_conv and cfg.max_idle_sec > 0 and idle_sec > cfg.max_idle_sec:
+        reason = f"idle {idle_sec/60:.1f}m > {cfg.max_idle_sec/60:.1f}m"
+    elif not only_conv and not is_immediate and idle_sec < cfg.min_idle_sec:
+        reason = f"idle {idle_sec/60:.1f}m < {cfg.min_idle_sec/60:.1f}m"
+    else:
+        skip, prev_reason = should_skip_previous_attempt(
+            compacted_map.get(cid) if isinstance(compacted_map, dict) else None,
+            step_num,
+            now_ts,
+            cfg.error_retry_cooldown_sec,
+        )
+        if skip:
+            reason = prev_reason
+
+    return {
+        "conversationId": cid,
+        "title": title or "",
+        "stepCount": step_num,
+        "usedTokens": used_tokens,
+        "idleSec": idle_sec,
+        "idleMin": round(idle_sec / 60, 1),
+        "status": status,
+        "cwd": workspace_from_uris(ws_uris, paths.home),
+        "transcriptPath": transcript_path,
+        "eligible": reason == "eligible",
+        "reason": reason,
+    }
+
+
+def fetch_candidates(
+    con: sqlite3.Connection,
+    paths: RuntimePaths,
+    cfg: CompactConfig,
+    now_ts: float,
+    only_conv: str | None,
+    verbose: bool,
+    ignore_entries: list[str] | None = None,
+) -> list[dict]:
+    entries = load_ignore_list(paths.ignore_file) if ignore_entries is None else ignore_entries
+    candidates = []
+    for row in con.execute(TOP_LEVEL_CONVS_SQL):
+        ev = _evaluate_conversation_row(
+            row,
+            paths,
+            cfg,
+            now_ts,
+            entries,
+            {},
+            only_conv=only_conv,
+            enforce_max_idle=True,
+            require_min_tokens=True,
+        )
+        if ev is None:
+            continue
+        if not ev["eligible"]:
+            if verbose:
+                log(f"skip {ev['conversationId'][:12]} ({ev['title']!r}, {ev['usedTokens']:,} tok): {ev['reason']}")
+            continue
+        candidates.append(ev)
+    return candidates
+
+
+def list_conversations(
+    paths: RuntimePaths,
+    cfg: CompactConfig,
+    *,
+    now_ts: float | None = None,
+) -> list[dict]:
+    if not paths.summary_db.is_file():
+        return []
+    current_ts = now_ts if now_ts is not None else time.time()
+    ignore_entries = load_ignore_list(paths.ignore_file)
+    state = load_state(paths.state_file)
+    compacted_map = state.get("compacted", {})
+
+    results: list[dict] = []
+    try:
+        with contextlib.closing(
+            sqlite3.connect(f"{paths.summary_db.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
+        ) as con:
+            for row in con.execute(TOP_LEVEL_CONVS_SQL):
+                ev = _evaluate_conversation_row(
+                    row,
+                    paths,
+                    cfg,
+                    current_ts,
+                    ignore_entries,
+                    compacted_map,
+                    only_conv=None,
+                    enforce_max_idle=False,
+                    require_min_tokens=False,
+                )
+                if ev is None:
+                    continue
+                results.append(
+                    {
+                        "conversationId": ev["conversationId"],
+                        "title": ev["title"],
+                        "usedTokens": ev["usedTokens"],
+                        "idleSec": round(ev["idleSec"], 1),
+                        "idleMin": ev["idleMin"],
+                        "status": ev["status"],
+                        "stepCount": ev["stepCount"],
+                        "reason": ev["reason"],
+                    }
+                )
+    except sqlite3.Error:
+        return []
+    return results
 
 
 def run_acp_compact(
@@ -680,7 +840,8 @@ def handle_stop_hook(cfg: CompactConfig, paths: RuntimePaths, stdin_text: str | 
     cid = payload.get("conversationId")
     last_input = (payload.get("lastUserInput") or "").strip().lower()
     if (
-        not cid
+        not isinstance(cid, str)
+        or not cid
         or cfg.immediate_tokens <= 0
         or last_input == "/compact"
         or last_input.startswith("/compact ")
@@ -709,6 +870,10 @@ def handle_stop_hook(cfg: CompactConfig, paths: RuntimePaths, stdin_text: str | 
                 )
     except Exception:
         pass
+
+    if is_ignored(cid, load_ignore_list(derived_paths.ignore_file)):
+        print("{}")
+        return 0
 
     tinfo = inspect_transcript(transcript_path)
     if tinfo["usedTokens"] >= cfg.immediate_tokens and not tinfo["alreadyCompacted"]:
@@ -745,6 +910,7 @@ def run_once(
         current_ts = now_ts if now_ts is not None else time.time()
         state = load_state(paths.state_file)
         compacted_map = state.setdefault("compacted", {})
+        ignore_entries = load_ignore_list(paths.ignore_file)
 
         with contextlib.closing(
             sqlite3.connect(f"{paths.summary_db.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0)
@@ -756,6 +922,7 @@ def run_once(
                 now_ts=current_ts,
                 only_conv=only_conv,
                 verbose=verbose,
+                ignore_entries=ignore_entries,
             )
 
         if not candidates:
@@ -825,12 +992,32 @@ def build_stop_hook_command(python_exe: str, script_path: Path, cfg: CompactConf
     return cmd
 
 
-def merge_hooks_json(hooks_path: Path, stop_command: str, dry_run: bool = False) -> dict:
+def merge_hooks_json(
+    hooks_path: Path,
+    stop_command: str,
+    dry_run: bool = False,
+    force: bool = False,
+) -> dict:
     existing: dict = {}
     if hooks_path.is_file():
-        existing = json.loads(hooks_path.read_text(encoding="utf-8"))
-        if not isinstance(existing, dict):
-            raise ValueError(f"hooks.json must be a JSON object: {hooks_path}")
+        corrupt_reason: str | None = None
+        try:
+            loaded = json.loads(hooks_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+            else:
+                corrupt_reason = f"hooks.json must be a JSON object: {hooks_path}"
+        except (OSError, json.JSONDecodeError) as exc:
+            corrupt_reason = f"Invalid hooks.json ({hooks_path}): {exc}"
+
+        if corrupt_reason is not None:
+            backup_path = hooks_path.with_name(f"{hooks_path.name}.bak")
+            if not dry_run:
+                shutil.copy2(hooks_path, backup_path)
+            if not force:
+                action = f"would back up to {backup_path} (dry-run)" if dry_run else f"backed up to {backup_path}"
+                raise ValueError(f"{corrupt_reason}; {action}. Re-run with --force to overwrite.")
+            existing = {}
 
     existing[HOOK_KEY] = {
         "Stop": [
@@ -864,7 +1051,7 @@ def remove_hook_from_json(hooks_path: Path, dry_run: bool = False) -> bool:
 
 
 def _daemon_command_args(paths: RuntimePaths, cfg: CompactConfig, interval: int = 120) -> list[str]:
-    args = [
+    return [
         str(paths.installed_script),
         "--daemon",
         "--interval",
@@ -878,7 +1065,6 @@ def _daemon_command_args(paths: RuntimePaths, cfg: CompactConfig, interval: int 
         "--log-file",
         str(paths.log_file),
     ]
-    return args
 
 
 def setup_scheduler(paths: RuntimePaths, cfg: CompactConfig, dry_run: bool = False) -> str:
@@ -1029,6 +1215,22 @@ def cmd_install(args: argparse.Namespace, cfg: CompactConfig, paths: RuntimePath
     source_script = Path(__file__).resolve()
     is_sandboxed = args.home is not None
     dry_run = args.dry_run
+    stop_cmd = build_stop_hook_command(sys.executable, paths.installed_script, cfg)
+
+    # Validate (and back up if corrupt) hooks.json BEFORE copying installed_script
+    if not args.no_hooks:
+        try:
+            merge_hooks_json(paths.hooks_json, stop_cmd, dry_run=True, force=args.force)
+        except (ValueError, OSError) as exc:
+            if not dry_run:
+                try:
+                    merge_hooks_json(paths.hooks_json, stop_cmd, dry_run=False, force=args.force)
+                except (ValueError, OSError) as real_exc:
+                    print(f"[install ERROR] {real_exc}", file=sys.stderr)
+                    return 1
+            else:
+                print(f"[install ERROR] {exc}", file=sys.stderr)
+                return 1
 
     if not dry_run:
         paths.local_bin_dir.mkdir(parents=True, exist_ok=True)
@@ -1038,8 +1240,12 @@ def cmd_install(args: argparse.Namespace, cfg: CompactConfig, paths: RuntimePath
     print(f"[install] script -> {paths.installed_script}" + (" (dry-run)" if dry_run else ""))
 
     if not args.no_hooks:
-        stop_cmd = build_stop_hook_command(sys.executable, paths.installed_script, cfg)
-        merge_hooks_json(paths.hooks_json, stop_cmd, dry_run=dry_run)
+        if not dry_run:
+            try:
+                merge_hooks_json(paths.hooks_json, stop_cmd, dry_run=False, force=args.force)
+            except (ValueError, OSError) as exc:
+                print(f"[install ERROR] {exc}", file=sys.stderr)
+                return 1
         print(f"[install] Stop hook '{HOOK_KEY}' -> {paths.hooks_json}" + (" (dry-run)" if dry_run else ""))
 
     if args.no_scheduler or is_sandboxed:
@@ -1094,10 +1300,12 @@ def collect_doctor_report(cfg: CompactConfig, paths: RuntimePaths) -> dict:
             hooks_error = str(exc)
 
     state = load_state(paths.state_file)
+    compacted_raw = state.get("compacted")
+    compacted = compacted_raw if isinstance(compacted_raw, dict) else {}
     recent_errors = [
         {"conversationId": cid, **entry}
-        for cid, entry in state.get("compacted", {}).items()
-        if entry.get("status") == "error"
+        for cid, entry in compacted.items()
+        if isinstance(entry, dict) and entry.get("status") == "error"
     ]
 
     checks = {
@@ -1127,7 +1335,7 @@ def collect_doctor_report(cfg: CompactConfig, paths: RuntimePaths) -> dict:
 def cmd_doctor(args: argparse.Namespace, cfg: CompactConfig, paths: RuntimePaths) -> int:
     report = collect_doctor_report(cfg, paths)
     if args.json:
-        print(json.dumps(report, indent=2, ensure_ascii=False))
+        print(json.dumps(report, indent=2, ensure_ascii=True))
     else:
         c = report["checks"]
         print(f"Python:           {'OK' if c['python']['ok'] else 'FAIL'} ({c['python']['version']} @ {c['python']['executable']})")
@@ -1136,6 +1344,36 @@ def cmd_doctor(args: argparse.Namespace, cfg: CompactConfig, paths: RuntimePaths
         print(f"Installed script: {'OK' if c['installedScript']['ok'] else 'MISSING'} ({c['installedScript']['path']})")
         print(f"Stop hook:        {'OK' if c['hooksJson']['ok'] else 'MISSING/INVALID'} ({c['hooksJson']['path']})")
         print(f"Recent errors:    {len(c['recentErrors'])}")
+    return 0
+
+
+def _format_conversations_table(items: list[dict]) -> str:
+    if not items:
+        return "No top-level conversations found."
+    headers = ("CONVERSATION_ID", "TOKENS", "IDLE_MIN", "STATUS", "REASON")
+    rows = [
+        (
+            str(it["conversationId"]),
+            f"{it['usedTokens']:,}",
+            f"{it['idleMin']:.1f}",
+            str(it["status"]),
+            str(it["reason"]),
+        )
+        for it in items
+    ]
+    widths = [max(len(headers[i]), *(len(r[i]) for r in rows)) for i in range(len(headers))]
+    fmt = "  ".join(f"{{:<{w}}}" for w in widths)
+    lines = [fmt.format(*headers), fmt.format(*("-" * w for w in widths))]
+    lines.extend(fmt.format(*r) for r in rows)
+    return "\n".join(lines)
+
+
+def cmd_list(args: argparse.Namespace, cfg: CompactConfig, paths: RuntimePaths) -> int:
+    items = list_conversations(paths, cfg)
+    if args.json:
+        print(json.dumps(items, indent=2, ensure_ascii=True))
+    else:
+        print(_format_conversations_table(items))
     return 0
 
 
@@ -1170,7 +1408,7 @@ def main(argv: list[str] | None = None) -> int:
     base_cfg = CompactConfig.from_env()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
 
-    subcommands = {"run", "install", "uninstall", "status", "doctor"}
+    subcommands = {"run", "install", "uninstall", "status", "doctor", "list"}
     if raw_argv and raw_argv[0] in subcommands:
         parser = argparse.ArgumentParser(prog="agy-auto-compact")
         sub = parser.add_subparsers(dest="subcommand", required=True)
@@ -1190,6 +1428,7 @@ def main(argv: list[str] | None = None) -> int:
         p_inst.add_argument("--dry-run", action="store_true")
         p_inst.add_argument("--no-hooks", action="store_true")
         p_inst.add_argument("--no-scheduler", action="store_true")
+        p_inst.add_argument("--force", action="store_true", help="Overwrite corrupt hooks.json after backup")
 
         p_un = sub.add_parser("uninstall", help="Uninstall script, Stop hook, and scheduler")
         _add_common_args(p_un, base_cfg)
@@ -1200,6 +1439,10 @@ def main(argv: list[str] | None = None) -> int:
             p_doc = sub.add_parser(name, help="Check installation and environment health")
             _add_common_args(p_doc, base_cfg)
             p_doc.add_argument("--json", action="store_true")
+
+        p_list = sub.add_parser("list", help="List top-level conversations and compaction status")
+        _add_common_args(p_list, base_cfg)
+        p_list.add_argument("--json", action="store_true")
 
         args = parser.parse_args(raw_argv)
     else:
@@ -1225,6 +1468,8 @@ def main(argv: list[str] | None = None) -> int:
         return cmd_uninstall(args, paths)
     if args.subcommand in ("status", "doctor"):
         return cmd_doctor(args, cfg, paths)
+    if args.subcommand == "list":
+        return cmd_list(args, cfg, paths)
 
     if getattr(args, "log_file", None):
         _LOG_FILE = args.log_file.expanduser()

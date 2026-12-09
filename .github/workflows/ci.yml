@@ -32,4 +32,5 @@ jobs:
           with tempfile.TemporaryDirectory() as tmp:
               subprocess.run([sys.executable, "agy_auto_compact.py", "install", "--home", tmp, "--no-scheduler"], check=True)
               subprocess.run([sys.executable, "agy_auto_compact.py", "doctor", "--home", tmp, "--json"], check=True)
+              subprocess.run([sys.executable, "agy_auto_compact.py", "list", "--home", tmp, "--json"], check=True)
               subprocess.run([sys.executable, "agy_auto_compact.py", "uninstall", "--home", tmp, "--no-scheduler"], check=True)
