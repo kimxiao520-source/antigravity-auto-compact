@@ -19,14 +19,14 @@ Google Antigravity 独立自动上下文压缩工具（支持 **Windows / macOS 
 
 ### Windows（PowerShell）
 ```powershell
-git clone https://github.com/kimxiao520-source/antigravity-auto-compact.git
+git clone https://github.com/annnnnn2007/antigravity-auto-compact.git
 cd antigravity-auto-compact
 .\install.ps1
 ```
 
 ### macOS / Linux
 ```bash
-git clone https://github.com/kimxiao520-source/antigravity-auto-compact.git
+git clone https://github.com/annnnnn2007/antigravity-auto-compact.git
 cd antigravity-auto-compact
 ./install.sh
 ```
@@ -64,7 +64,7 @@ python agy_auto_compact.py uninstall
 ## 让 AI 直接帮你安装（复制发给 Antigravity）
 
 ```text
-请帮我下载并安装 https://github.com/kimxiao520-source/antigravity-auto-compact ，先运行 `python scripts/lint_repo.py` 和 `python -W error::ResourceWarning -m unittest discover -s tests -t .`，检查本机 Python 3.10+ 和 agy CLI 是否就绪，然后执行安装脚本并运行 `doctor --json` 向我汇报结果。
+请帮我下载并安装 https://github.com/annnnnn2007/antigravity-auto-compact ，先运行 `python scripts/lint_repo.py` 和 `python -W error::ResourceWarning -m unittest discover -s tests -t .`，检查本机 Python 3.10+ 和 agy CLI 是否就绪，然后执行安装脚本并运行 `doctor --json` 向我汇报结果。
 ```
 
 ## License
