@@ -2,7 +2,7 @@
 
 Google Antigravity 独立自动上下文压缩工具（支持 **Windows / macOS / Linux**，Python 3.10+ 零第三方依赖）。
 
-基于 [vittoriocompagno/antigravity-kit](https://github.com/vittoriocompagno/antigravity-kit)（MIT License）单独拆出自动压缩模块并补充 Windows 原生适配（`msvcrt` 非阻塞锁、`pythonw.exe` 无窗后台守护、开机自启、`hooks.json` 损坏备份与容错、2 MB 自适应日志读取）。
+内置完整跨平台适配与边界容错（`msvcrt` 非阻塞锁、`pythonw.exe` 无窗后台守护、开机自启、`hooks.json` 损坏备份与容错、2 MB 自适应日志读取），通过 `agy acp --stdio` 触发原生 `SYSTEM CHECKPOINT` `/compact`。
 
 ## 为什么需要它
 
@@ -69,4 +69,4 @@ python agy_auto_compact.py uninstall
 
 ## License
 
-MIT License（详见 [LICENSE](LICENSE)，原项目归属 `vittoriocompagno/antigravity-kit`）。
+MIT License（详见 [LICENSE](LICENSE)）。

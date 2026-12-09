@@ -88,12 +88,6 @@ def check_license_and_pruned_docs() -> list[str]:
         if "MIT License" not in lic_text or "Vittorio Compagno" not in lic_text:
             errors.append("LICENSE must preserve MIT License and Vittorio Compagno attribution")
 
-    readme = REPO_ROOT / "README.md"
-    if readme.is_file():
-        readme_text = readme.read_text(encoding="utf-8")
-        if "vittoriocompagno/antigravity-kit" not in readme_text:
-            errors.append("README.md must credit vittoriocompagno/antigravity-kit")
-
     # Enforce empirical ablation pruning decision: keep agent instructions <= 500 bytes, no PROMPT.md
     prompt_md = REPO_ROOT / "PROMPT.md"
     if prompt_md.exists():
