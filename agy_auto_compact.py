@@ -2,7 +2,6 @@
 """Standalone idle and high-context auto-compaction for Antigravity.
 
 Cross-platform (Windows / macOS / Linux), Python 3.10+ stdlib-only.
-Derived from vittoriocompagno/antigravity-kit's standalone compaction module.
 """
 
 from __future__ import annotations
